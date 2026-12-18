@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package streamer;
+
+// The auth server's login/registration protocol (see
+// MULTI_USER_DESIGN.md's "Authentication"): a separate exchange from
+// protocol.proto's ingest wire protocol, with its own port and its own
+// TLS-protected trust boundary (this one carries a password), never
+// mixed into StreamMessage's oneof.
+
+message LoginRequest {
+    string username = 1;
+    string password = 2;
+}
+
+message LoginResponse {
+    bool success = 1;
+    string session_token = 2; // set only when success is true
+    int64 expires_at = 3;     // unix seconds; set only when success is true
+    string error_message = 4; // set only when success is false; always the
+                               // same generic text regardless of whether
+                               // the username or the password was wrong
+}
+
+// Self-service account creation: no invite/approval step, consistent
+// with this being a private-network tool with no rate-limiting anywhere
+// else in the design either. A successful registration also logs the new
+// account in immediately (see RegisterResponse), avoiding a second round
+// trip just to get the token a brand-new user would need for a
+// LoginRequest right afterward anyway.
+//
+// pow_timestamp/pow_nonce: a small client-side proof-of-work gating bulk
+// automated registration, the same idea as Web's own
+// GET /api/register/challenge, adapted for this protocol's own shape.
+// Deliberately not a server-issued challenge: AuthRequest is a single
+// request/response exchange (see its own comment below), and a
+// challenge round trip would break that invariant for registration
+// alone. Instead, Hashcash-style: the server checks that
+// sha256(username + ":" + pow_timestamp + ":" + pow_nonce) meets a
+// difficulty target and that pow_timestamp is recent (see
+// Receiver/src/auth/registration_pow.hpp for the actual verification
+// and the full reasoning, including why binding to a public,
+// predictable timestamp instead of a random challenge still gates the
+// property that actually matters here).
+message RegisterRequest {
+    string username = 1;
+    string password = 2;
+    int64 pow_timestamp = 3; // unix seconds
+    string pow_nonce = 4;
+}
+
+message RegisterResponse {
+    bool success = 1;
+    string session_token = 2; // set only when success is true; see
+                               // RegisterRequest's own comment for why
+                               // registering also logs in
+    int64 expires_at = 3;     // unix seconds; set only when success is true
+    string error_message = 4; // set only when success is false (e.g. the
+                               // username is already taken)
+}
+
+// One connection, one request, one response: the auth server reads
+// exactly one AuthRequest and replies with exactly one AuthResponse,
+// able to carry either a login or a registration. Mirrors
+// StreamMessage's own oneof-multiplexing pattern rather than inventing a
+// different convention for this second protocol.
+message AuthRequest {
+    oneof payload {
+        LoginRequest login = 1;
+        // Named register_account, not register: "register" is still a
+        // reserved word in C++ (its storage-class meaning was dropped in
+        // C++17, but the keyword itself wasn't), which would collide with
+        // protoc's generated accessor names.
+        RegisterRequest register_account = 2;
+    }
+}
+
+message AuthResponse {
+    oneof payload {
+        LoginResponse login = 1;
+        RegisterResponse register_account = 2;
+    }
+}

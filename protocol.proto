@@ -1,0 +1,202 @@
+syntax = "proto3";
+
+package streamer;
+
+message Handshake {
+    uint32 protocol_version = 1;
+    bytes sha256 = 2;
+    uint32 atom_count = 3;
+    uint32 aux_file_count = 4;
+    // Opaque session token from the TLS auth server (auth_protocol.proto,
+    // auth/auth_server.cpp); see MULTI_USER_DESIGN.md's
+    // "Authentication". Rides here rather than inside analysis.json's
+    // params specifically so it never gets written to data/<sha256>/aux/
+    // or logged the way aux files are.
+    string session_token = 5;
+    // Cheap to get (xdrfile's read_xtc_header does an index/offset scan,
+    // not a full per-frame decode; see ANALYSIS_ENVELOPE_DESIGN.md's
+    // resumability section) and the Sender already computes it for its own
+    // frame-stepping loop (XtcReader::frameCount()). Lets a resumable
+    // analysis know how many frames it's ultimately expecting, not just how
+    // many it has so far.
+    uint32 total_frames = 6;
+    // Empty for a fresh request. Non-empty: "I'm polling an existing
+    // queued request" (see SessionQueued below) -- aux_file_count is
+    // expected to be 0 in this case, since aux files were already
+    // captured on disk when the ticket was first created; the Receiver
+    // re-derives them from data/<sha256>/aux/ instead of expecting them
+    // resent.
+    string queue_ticket = 7;
+    // One entry per aux file at or above the large-file threshold (see
+    // common/aux_filename.hpp's isLargeAuxFile), declared here instead
+    // of being sent as a normal AuxFile below. Always present, fresh
+    // request or poll alike, since resolving these costs nothing until
+    // the Receiver actually admits this session (see AuxFileDecision):
+    // a queued request's large files are declared again on every poll,
+    // the same as this whole Handshake is resent on every poll attempt.
+    repeated LargeAuxDeclaration large_aux_files = 8;
+}
+
+message AuxFile {
+    string filename = 1;
+    bytes content = 2;
+}
+
+// One entry per large aux file (see Handshake.large_aux_files), sent
+// instead of the file's own bytes. content_sha256 is the same hex
+// encoding sha256Hex uses elsewhere in this codebase.
+message LargeAuxDeclaration {
+    string filename = 1;
+    string content_sha256 = 2;
+    uint64 size = 3;
+}
+
+// Sent by the Receiver once per entry in Handshake.large_aux_files,
+// after this session is admitted (see ingest.cpp's negotiateSession),
+// never for a session that ends up queued instead -- a queued request
+// never reaches this exchange at all, so the Sender's own read loop
+// after sending its normal aux files just reads StreamMessages until it
+// hits a CacheStatus/SessionQueued/Rejection, handling any
+// AuxFileDecision messages along the way. need_content true means the
+// Receiver's own content-addressed blob store (data/_aux_blobs/) has no
+// file under content_sha256 yet; the Sender replies with one ordinary
+// AuxFile message carrying that file's real bytes. need_content false
+// means the Receiver already holds this exact content from an earlier
+// session and will symlink to it instead, the whole point of this
+// exchange.
+message AuxFileDecision {
+    string filename = 1;
+    bool need_content = 2;
+}
+
+enum CacheStatusValue {
+    NEEDS_FRAMES = 0;
+    CACHED = 1;
+    // Another connection is currently computing this exact
+    // (sha256, analysis_type, params, stride) combination right now; see
+    // ANALYSIS_ENVELOPE_DESIGN.md's "true simultaneous concurrency". The
+    // Sender doesn't need to send frames for this entry either, same as
+    // CACHED, just for a different reason.
+    LOCKED = 2;
+}
+
+message CacheStatusEntry {
+    CacheStatusValue status = 1;
+    uint32 run_id = 2;
+    // The source file's actual frame index to resume from: min(frames
+    // received so far, across every NEEDS_FRAMES entry in this session) x
+    // stride. 0 for a fresh run. Same value repeated on every entry in one
+    // CacheStatus reply (see architecture.md's "Resuming interrupted
+    // transmissions & frame striding"); the Sender seeks straight here via
+    // XtcReader::seekToFrame instead of restreaming from the start.
+    uint32 resume_from_frame = 3;
+}
+
+message CacheStatus {
+    repeated CacheStatusEntry entries = 1;
+}
+
+message Frame {
+    int32 step = 1;
+    float time = 2;
+    repeated float box = 3;       // 9 values: 3x3 matrix, row-major
+    repeated float positions = 4; // atom_count * 3 values
+}
+
+// Sent instead of a CacheStatus (or HandshakeAck, see below) when
+// negotiateSession rejects a session (missing/expired session_token,
+// malformed analysis.json, ...). Without this, the Sender would only
+// ever see the Receiver hang up mid-negotiation (a raw "Broken pipe"
+// from its own next write), with the actual reason visible only in the
+// Receiver's local stderr log. See ingest.cpp's reject() helper, the
+// single place this gets sent from.
+message Rejection {
+    string message = 1;
+}
+
+// Sent immediately after a Handshake passes its session_token check,
+// before the Sender commits to sending any AuxFile messages. Without
+// this explicit ack, a Sender that unconditionally sends its
+// (potentially large; force-field .itp files here run into the tens of
+// MB) aux files right after the Handshake has no way to learn about an
+// early Rejection before those writes either complete pointlessly or
+// fail outright: once the Receiver has rejected and closed its end
+// without ever reading the aux files the Sender is about to send, the
+// Sender's own writes into that now-one-sided connection fail with a raw
+// socket error, not a readable Rejection, so the same reply, sent, is
+// never reachable without this synchronization point.
+message HandshakeAck {
+}
+
+// Sent instead of a CacheStatus when this request's own analysis count
+// would push the Receiver's ActiveWorkerBudget (see
+// dispatch/active_worker_budget.hpp) over its total slot count if
+// admitted right now. Deliberately does not hold the connection open
+// (no heartbeat/keepalive exists on this connection, and none is added
+// for this): the Sender disconnects and reconnects later with
+// `Handshake.queue_ticket` set to `ticket_id`, asking again -- see
+// dispatch/session_queue_registry.hpp for the FIFO queue this
+// implements and ingest.cpp's own admission logic for exactly when this
+// is sent instead of CacheStatus.
+message SessionQueued {
+    string ticket_id = 1;
+    uint32 queue_position = 2;      // 0 = next in line
+    uint32 poll_after_seconds = 3;  // server-suggested wait before the next poll
+}
+
+// Sent by Web, never by Sender, to trigger a batch comparison between
+// two already-ingested trajectories, each already carrying a completed
+// prepare_for_simbols run (see SIMBOLS_DESIGN.md). Unlike Handshake,
+// this never precedes any aux files or frames: the two trajectories
+// involved already finished streaming, in their own, earlier sessions.
+// credential is checked against WEB_SERVICE_CREDENTIAL_PATH's own
+// contents (or its override), the one thing that authenticates this as
+// really coming from Web; requesting_username is carried only for log
+// attribution (see user_admin logs), never for authentication.
+// dry_run true asks only for the prescreen check (see
+// ComparisonDryRunResult below); no analysis_runs rows are created
+// either way for a dry run.
+message ComparisonRequest {
+    string credential = 1;
+    string comparative_analysis_type = 2;
+    string sha256_a = 3;
+    string sha256_b = 4;
+    string params_json = 5;
+    string requesting_username = 6;
+    bool dry_run = 7;
+}
+
+// Reply to a non-dry-run ComparisonRequest that was accepted: one
+// analysis_runs row now exists under each trajectory's own sha256 (see
+// SIMBOLS_DESIGN.md's "two rows, one per trajectory"), both already
+// running. The actual comparison is computed afterward, off this
+// connection, which closes right after this reply; Web never holds it
+// open waiting for the result (see WS /ws/runs/{run_id} for that).
+message ComparisonAccepted {
+    uint32 run_id_a = 1;
+    uint32 run_id_b = 2;
+}
+
+// Reply to a dry-run ComparisonRequest. warning is empty when the two
+// trajectories' prepared data looks statistically comparable; non-empty
+// is the text Web shows the user before they decide whether to proceed
+// anyway.
+message ComparisonDryRunResult {
+    string warning = 1;
+}
+
+message StreamMessage {
+    oneof payload {
+        Handshake handshake = 1;
+        AuxFile aux_file = 2;
+        CacheStatus cache_status = 3;
+        Frame frame = 4;
+        Rejection rejection = 5;
+        HandshakeAck handshake_ack = 6;
+        SessionQueued session_queued = 7;
+        AuxFileDecision aux_file_decision = 8;
+        ComparisonRequest comparison_request = 9;
+        ComparisonAccepted comparison_accepted = 10;
+        ComparisonDryRunResult comparison_dry_run_result = 11;
+    }
+}
